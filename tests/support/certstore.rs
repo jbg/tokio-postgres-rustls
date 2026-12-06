@@ -13,6 +13,12 @@ impl CertStore<'_> {
             .add(CertificateDer::from_pem_file("tests/support/ca.crt").expect("load ca cert"))
             .expect("add root ca");
         roots
+            .add(
+                CertificateDer::from_pem_file("tests/support/ca_ecdsa.crt")
+                    .expect("load ecdsa ca cert"),
+            )
+            .expect("add ecdsa root ca");
+        roots
     }
 
     pub(crate) fn sha256<'a>() -> CertStore<'a> {

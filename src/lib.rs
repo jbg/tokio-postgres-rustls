@@ -23,11 +23,14 @@ mod private {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio_postgres::tls::{ChannelBinding, TlsConnect};
     use tokio_rustls::{TlsConnector, client::TlsStream};
+    use x509_cert::der::asn1::ContextSpecific;
     use x509_cert::der::oid::db::rfc5912::{
-        ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, ID_SHA_1, ID_SHA_256, ID_SHA_384, ID_SHA_512,
-        SHA_1_WITH_RSA_ENCRYPTION, SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION,
-        SHA_512_WITH_RSA_ENCRYPTION,
+        ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, ECDSA_WITH_SHA_512, ID_RSASSA_PSS, ID_SHA_1,
+        ID_SHA_256, ID_SHA_384, ID_SHA_512, SHA_1_WITH_RSA_ENCRYPTION, SHA_256_WITH_RSA_ENCRYPTION,
+        SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
     };
+    use x509_cert::der::{SliceReader, Tag, TagNumber, Tagged};
+    use x509_cert::spki::AlgorithmIdentifierOwned;
     use x509_cert::{Certificate, der::Decode, der::oid::ObjectIdentifier};
 
     pub enum TlsConnectFuture<S> {
@@ -119,11 +122,47 @@ mod private {
             ID_SHA_384 | SHA_384_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_384 => {
                 Some(ChannelBindingDigest::Sha384)
             }
-            ID_SHA_512 | SHA_512_WITH_RSA_ENCRYPTION => Some(ChannelBindingDigest::Sha512),
+            ID_SHA_512 | SHA_512_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_512 => {
+                Some(ChannelBindingDigest::Sha512)
+            }
             // Unsupported algorithms, including pure signature algorithms like Ed25519, have no
             // digest to use for tls-server-end-point channel binding.
             _ => None,
         }
+    }
+
+    /// The digest for tls-server-end-point channel binding of a certificate signed with
+    /// `signature_algorithm`. RSASSA-PSS names its hash function in its parameters rather than in
+    /// its OID, so the digest follows that hash, as RFC 5929, section 4.1 asks.
+    pub(super) fn certificate_channel_binding_digest(
+        signature_algorithm: &AlgorithmIdentifierOwned,
+    ) -> Option<ChannelBindingDigest> {
+        if signature_algorithm.oid == ID_RSASSA_PSS {
+            return rsassa_pss_hash(signature_algorithm).and_then(channel_binding_digest);
+        }
+        channel_binding_digest(signature_algorithm.oid)
+    }
+
+    /// The hash function of RSASSA-PSS parameters: their first field, `hashAlgorithm`, which is
+    /// SHA-1 when absent (RFC 4055, section 3.1):
+    ///
+    /// ```text
+    /// RSASSA-PSS-params ::= SEQUENCE {
+    ///     hashAlgorithm      [0] HashAlgorithm DEFAULT sha1Identifier,
+    ///     ... }
+    /// ```
+    fn rsassa_pss_hash(signature_algorithm: &AlgorithmIdentifierOwned) -> Option<ObjectIdentifier> {
+        let parameters = signature_algorithm.parameters.as_ref()?;
+        if parameters.tag() != Tag::Sequence {
+            return None;
+        }
+        let mut fields = SliceReader::new(parameters.value()).ok()?;
+        let hash = ContextSpecific::<AlgorithmIdentifierOwned>::decode_explicit(
+            &mut fields,
+            TagNumber::N0,
+        )
+        .ok()?;
+        Some(hash.map_or(ID_SHA_1, |hash| hash.value.oid))
     }
 
     impl<S> tokio_postgres::tls::TlsStream for RustlsStream<S>
@@ -135,7 +174,7 @@ mod private {
             match session.peer_certificates() {
                 Some(certs) if !certs.is_empty() => Certificate::from_der(&certs[0])
                     .ok()
-                    .and_then(|cert| channel_binding_digest(cert.signature_algorithm.oid))
+                    .and_then(|cert| certificate_channel_binding_digest(&cert.signature_algorithm))
                     .map_or_else(ChannelBinding::none, |algorithm| {
                         ChannelBinding::tls_server_end_point(algorithm.digest(certs[0].as_ref()))
                     }),
@@ -275,7 +314,12 @@ mod tests {
     };
     #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     use tokio::io::DuplexStream;
-    use x509_cert::der::oid::db::{rfc5912::SHA_512_WITH_RSA_ENCRYPTION, rfc8410::ID_ED_25519};
+    use x509_cert::der::oid::db::{
+        rfc5912::{ECDSA_WITH_SHA_512, ID_RSASSA_PSS, SHA_512_WITH_RSA_ENCRYPTION},
+        rfc8410::ID_ED_25519,
+    };
+    use x509_cert::der::{Any, Decode};
+    use x509_cert::spki::AlgorithmIdentifierOwned;
 
     #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     fn client_config_with_provider(
@@ -412,5 +456,52 @@ mod tests {
             .expect("SHA-512 signature algorithm should map to a digest");
 
         assert_eq!(algorithm.output_len(), 64);
+    }
+
+    #[test]
+    fn sha512_with_ecdsa_has_channel_binding_digest() {
+        let algorithm = private::channel_binding_digest(ECDSA_WITH_SHA_512)
+            .expect("ECDSA with SHA-512 should map to a digest");
+
+        assert_eq!(algorithm.output_len(), 64);
+    }
+
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+    #[test]
+    fn rsassa_pss_uses_the_hash_in_its_parameters() {
+        use rustls::pki_types::pem::PemObject;
+
+        let der = CertificateDer::from_pem_file("tests/support/server_rsa_pss_sha384.crt")
+            .expect("load RSASSA-PSS server cert");
+        let cert = x509_cert::Certificate::from_der(&der).expect("parse RSASSA-PSS server cert");
+        assert_eq!(cert.signature_algorithm.oid, ID_RSASSA_PSS);
+        let algorithm = private::certificate_channel_binding_digest(&cert.signature_algorithm)
+            .expect("RSASSA-PSS with SHA-384 should map to a digest");
+
+        assert_eq!(algorithm.output_len(), 48);
+    }
+
+    #[test]
+    fn rsassa_pss_without_a_hash_parameter_uses_sha256() {
+        // Every RSASSA-PSS parameter left at its default: the hash is SHA-1, which
+        // tls-server-end-point replaces with SHA-256.
+        let signature_algorithm = AlgorithmIdentifierOwned {
+            oid: ID_RSASSA_PSS,
+            parameters: Some(Any::from_der(&[0x30, 0x00]).expect("an empty SEQUENCE")),
+        };
+        let algorithm = private::certificate_channel_binding_digest(&signature_algorithm)
+            .expect("RSASSA-PSS with SHA-1 should map to a digest");
+
+        assert_eq!(algorithm.output_len(), 32);
+    }
+
+    #[test]
+    fn rsassa_pss_without_parameters_has_no_channel_binding_digest() {
+        let signature_algorithm = AlgorithmIdentifierOwned {
+            oid: ID_RSASSA_PSS,
+            parameters: None,
+        };
+
+        assert!(private::certificate_channel_binding_digest(&signature_algorithm).is_none());
     }
 }

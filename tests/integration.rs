@@ -14,6 +14,9 @@ const CA_CERT: &str = "tests/support/ca.crt";
 const SERVER_CERT: &str = "tests/support/server.crt";
 const SERVER_SHA384_CERT: &str = "tests/support/server_sha384.crt";
 const SERVER_SHA512_CERT: &str = "tests/support/server_sha512.crt";
+const SERVER_RSA_PSS_SHA384_CERT: &str = "tests/support/server_rsa_pss_sha384.crt";
+#[cfg(feature = "aws-lc-rs")]
+const SERVER_ECDSA_SHA512_CERT: &str = "tests/support/server_ecdsa_sha512.crt";
 const SERVER_KEY: &str = "tests/support/server.key";
 
 #[tokio::test]
@@ -98,6 +101,38 @@ async fn scram_sha384_channel_binding_works() {
 async fn scram_sha512_channel_binding_works() {
     let mut pg = start_postgres("scram-sha512", SERVER_SHA512_CERT).await;
     let certs = CertStore::sha512();
+
+    let tls_config = client_config_builder()
+        .with_root_certificates(certs.roots)
+        .with_client_auth_cert(certs.client_certs, certs.client_key)
+        .expect("build rustls client config");
+    let tls = MakeRustlsConnect::new(tls_config);
+
+    assert_select_one(&scram_config(pg.port), tls).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn scram_rsa_pss_sha384_channel_binding_works() {
+    let mut pg = start_postgres("scram-rsa-pss-sha384", SERVER_RSA_PSS_SHA384_CERT).await;
+    let certs = CertStore::sha256();
+
+    let tls_config = client_config_builder()
+        .with_root_certificates(certs.roots)
+        .with_client_auth_cert(certs.client_certs, certs.client_key)
+        .expect("build rustls client config");
+    let tls = MakeRustlsConnect::new(tls_config);
+
+    assert_select_one(&scram_config(pg.port), tls).await;
+    pg.cleanup().await;
+}
+
+// ring verifies no ECDSA signature made with SHA-512, so only aws-lc-rs accepts this certificate.
+#[cfg(feature = "aws-lc-rs")]
+#[tokio::test]
+async fn scram_ecdsa_sha512_channel_binding_works() {
+    let mut pg = start_postgres("scram-ecdsa-sha512", SERVER_ECDSA_SHA512_CERT).await;
+    let certs = CertStore::sha256();
 
     let tls_config = client_config_builder()
         .with_root_certificates(certs.roots)
